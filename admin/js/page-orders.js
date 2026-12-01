@@ -70,8 +70,13 @@
     if (state.q) {
       var key = U.deaccent(state.q);
       rows = rows.filter(function (o) {
+        var b2bMatch = (Admin.b2b && Admin.b2b.findRecordByOrder) ? Admin.b2b.findRecordByOrder(o) : null;
+        var b2bCode = (b2bMatch && b2bMatch.record) ? b2bMatch.record.code : '';
+        var b2bComp = (b2bMatch && b2bMatch.record) ? b2bMatch.record.company : '';
         return U.deaccent(o.fullname || '').indexOf(key) !== -1 ||
                U.deaccent(o.email || '').indexOf(key) !== -1 ||
+               U.deaccent(b2bCode).indexOf(key) !== -1 ||
+               U.deaccent(b2bComp).indexOf(key) !== -1 ||
                String(o.id) === state.q.replace('#', '').trim();
       });
     }
@@ -127,6 +132,11 @@
   async function render(view) {
     var q = Admin.query();
     if (q.status !== undefined) { state.status = q.status; state.page = 1; }
+    if (q.q !== undefined) { state.q = q.q; state.page = 1; }
+
+    if (Admin.b2b && Admin.b2b.syncOrdersFromSupabase) {
+      try { await Admin.b2b.syncOrdersFromSupabase(); } catch (e) {}
+    }
 
     var counts = await statusCounts();
     var rows = await fetchAll();
@@ -150,11 +160,11 @@
               }).join('') +
             '</div>' +
 
-            '<div class="position-relative" style="min-width:200px">' +
+            '<div class="position-relative" style="min-width:220px">' +
               '<i class="bi bi-search position-absolute text-ink-3" ' +
                  'style="left:.75rem;top:50%;transform:translateY(-50%)"></i>' +
               '<input type="search" class="form-control ps-5" id="oSearch" ' +
-                     'placeholder="Tên khách hoặc mã đơn" value="' + esc(state.q) + '" ' +
+                     'placeholder="Tên khách, mã KH B2B (KH01) hoặc mã đơn" value="' + esc(state.q) + '" ' +
                      'aria-label="Tìm đơn hàng">' +
             '</div>' +
 
@@ -165,8 +175,12 @@
               }).join('') +
             '</select>' +
 
-            '<button type="button" class="btn btn-primary ms-auto" id="oAdd">' +
-              '<i class="bi bi-plus-lg me-1"></i>Tạo đơn hàng</button>' +
+            '<div class="ms-auto d-flex gap-2">' +
+              '<a href="#/crm?tab=audit" class="btn btn-outline-dark">' +
+                '<i class="bi bi-kanban me-1"></i>Sổ Đơn &amp; Công nợ B2B</a>' +
+              '<button type="button" class="btn btn-primary" id="oAdd">' +
+                '<i class="bi bi-plus-lg me-1"></i>Tạo đơn hàng</button>' +
+            '</div>' +
           '</div>' +
         '</div>' +
 
@@ -199,12 +213,16 @@
 
     return '<table class="table table-hover align-middle mb-0">' +
       '<thead><tr>' +
-        '<th>Mã đơn</th><th>Khách hàng</th><th>Ngày đặt</th>' +
+        '<th>Mã đơn</th><th>Khách hàng &amp; Liên kết CRM B2B</th><th>Ngày đặt</th>' +
         '<th class="num">Số lượng &amp; Bậc B2B</th><th class="num">Tổng tiền</th>' +
         '<th style="min-width:170px">Trạng thái</th>' +
-        '<th class="text-end" style="width:120px">Thao tác</th>' +
+        '<th class="text-end" style="width:145px">Thao tác</th>' +
       '</tr></thead><tbody>' +
       rows.map(function (o) {
+        var b2bMatch = (Admin.b2b && Admin.b2b.findRecordByOrder) ? Admin.b2b.findRecordByOrder(o) : null;
+        var b2bRec = b2bMatch ? b2bMatch.record : null;
+        var b2bHist = b2bMatch ? b2bMatch.historyItem : null;
+
         var tierBadge = '';
         if (o.units >= 800) {
           tierBadge = '<span class="badge bg-success-subtle text-success-emphasis border border-success-subtle">Bậc 3 · CN 30 ngày</span>';
@@ -220,8 +238,13 @@
                      'data-view="' + o.id + '">#' + o.id + '</button></td>' +
           '<td>' +
             (o.fullname
-              ? '<div class="fw-semibold fs-13">' + esc(o.fullname) + '</div>' +
-                '<div class="fs-12 text-ink-3">' + esc(o.email || '') + '</div>'
+              ? '<div class="fw-semibold fs-13 d-flex align-items-center gap-1 flex-wrap">' +
+                  (b2bRec ? '<span class="badge bg-dark font-monospace" title="Khách hàng Doanh nghiệp CRM B2B">' + esc(b2bRec.code) + ' · B2B</span>' : '') +
+                  '<span>' + esc(o.fullname) + '</span>' +
+                '</div>' +
+                '<div class="fs-12 text-ink-3">' + esc(o.email || '') +
+                  (b2bHist && b2bHist.paymentStatus ? ' · <span class="text-primary fw-semibold">' + esc(b2bHist.paymentStatus) + '</span>' : '') +
+                '</div>'
               : '<span class="text-ink-3 fst-italic fs-13">Khách đã bị xóa</span>') +
           '</td>' +
           '<td class="fs-13">' + esc(U.dateTimeVN(o.order_date)) + '</td>' +
@@ -238,6 +261,10 @@
             '</select>' +
           '</td>' +
           '<td class="text-end text-nowrap">' +
+            (b2bRec
+              ? '<button type="button" class="btn btn-sm btn-outline-primary me-1" data-b2b-hist="' + esc(b2bRec.code) +
+                '" title="Mở Sổ Lịch sử Đơn &amp; Công nợ B2B (' + esc(b2bRec.code) + ')"><i class="bi bi-clock-history"></i></button>'
+              : '') +
             '<button type="button" class="btn btn-sm btn-light border" data-view="' + o.id +
                    '" title="Xem chi tiết"><i class="bi bi-eye"></i></button> ' +
             '<button type="button" class="btn btn-sm btn-light border" data-edit="' + o.id +
@@ -286,6 +313,16 @@
     view.querySelectorAll('[data-del]').forEach(function (b) {
       b.addEventListener('click', function () { remove(Number(b.getAttribute('data-del'))); });
     });
+    view.querySelectorAll('[data-b2b-hist]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var code = b.getAttribute('data-b2b-hist');
+        if (Admin.openCrmOrderHistory) {
+          Admin.openCrmOrderHistory(code);
+        } else {
+          location.hash = '#/crm?history=' + encodeURIComponent(code);
+        }
+      });
+    });
 
     view.querySelectorAll('[data-st]').forEach(function (sel) {
       sel.addEventListener('change', function () {
@@ -330,8 +367,12 @@
       ui.toast('Lỗi cập nhật trạng thái: ' + error.message, 'err');
       return;
     }
-    ui.toast('Đơn #' + id + ': ' + Admin.STATUS[status].label.toLowerCase() + '.', 'ok');
+    if (Admin.b2b && Admin.b2b.syncOrderStatusToCrm) {
+      Admin.b2b.syncOrderStatusToCrm(id, status);
+    }
+    ui.toast('Đơn #' + id + ': ' + Admin.STATUS[status].label.toLowerCase() + ' (đã đồng bộ CRM B2B).', 'ok');
     Admin.refreshBadges();
+    Admin.reload();
   }
 
   /* ======================================================================
@@ -356,12 +397,36 @@
 
     var lines = await items(id);
     var sum = lines.reduce(function (s, r) { return s + r.subtotal; }, 0);
+    var b2bMatch = (Admin.b2b && Admin.b2b.findRecordByOrder) ? Admin.b2b.findRecordByOrder(o) : null;
+    var b2bRec = b2bMatch ? b2bMatch.record : null;
+    var b2bHist = b2bMatch ? b2bMatch.historyItem : null;
 
     ui.modal({
       rawTitle: 'Đơn hàng <span class="text-brand">#' + id + '</span> ' +
-                ui.statusBadge(o.status),
+                ui.statusBadge(o.status) +
+                (b2bRec ? ' <span class="badge bg-dark font-monospace ms-1">' + esc(b2bRec.code) + ' · CRM B2B</span>' : ''),
       size: 'lg',
       body:
+        (b2bRec ? (
+          '<div class="p-2 px-3 rounded border bg-primary-subtle border-primary-subtle mb-3 d-flex flex-wrap justify-content-between align-items-center gap-2 fs-12">' +
+            '<div>' +
+              '<div class="fw-bold text-primary-emphasis"><i class="bi bi-building-check me-1"></i>Hồ sơ CRM B2B: ' + esc(b2bRec.company) + ' (' + esc(b2bRec.code) + ')</div>' +
+              '<div class="text-ink-2">Chính sách: <strong>' + esc((b2bHist && b2bHist.paymentStatus) || b2bRec.paymentStatus || b2bRec.policy) + '</strong>' +
+                (b2bHist && b2bHist.creditDueDate ? ' · Hạn CN: <strong>' + esc(b2bHist.creditDueDate) + '</strong>' : '') +
+                ' · Chu kỳ Re-order: <strong>' + (b2bRec.reorderCycleDays || 25) + ' ngày</strong>' +
+              '</div>' +
+            '</div>' +
+            '<div class="d-flex gap-1">' +
+              '<button type="button" class="btn btn-xs btn-outline-primary bg-white py-1 px-2" data-b2b-open-hist>' +
+                '<i class="bi bi-receipt me-1"></i>Lịch sử đơn B2B' +
+              '</button>' +
+              '<button type="button" class="btn btn-xs btn-primary py-1 px-2" data-b2b-open-360>' +
+                '<i class="bi bi-person-vcard me-1"></i>Hồ sơ 360°' +
+              '</button>' +
+            '</div>' +
+          '</div>'
+        ) : '') +
+
         '<div class="row g-3 mb-3">' +
           info('Khách hàng', o.fullname || 'Khách đã bị xóa') +
           info('Liên hệ', (o.email || '—') + (o.phone ? ' · ' + o.phone : '')) +
@@ -413,6 +478,26 @@
           close();
           setTimeout(function () { openEditor(id); }, 260);
         });
+        var btn360 = el.querySelector('[data-b2b-open-360]');
+        if (btn360 && b2bRec) {
+          btn360.addEventListener('click', function () {
+            close();
+            setTimeout(function () {
+              if (Admin.openCrmCustomer360) Admin.openCrmCustomer360(b2bRec.code);
+              else location.hash = '#/crm?open360=' + encodeURIComponent(b2bRec.code);
+            }, 260);
+          });
+        }
+        var btnHist = el.querySelector('[data-b2b-open-hist]');
+        if (btnHist && b2bRec) {
+          btnHist.addEventListener('click', function () {
+            close();
+            setTimeout(function () {
+              if (Admin.openCrmOrderHistory) Admin.openCrmOrderHistory(b2bRec.code);
+              else location.hash = '#/crm?history=' + encodeURIComponent(b2bRec.code);
+            }, 260);
+          });
+        }
       }
     });
   }
@@ -448,8 +533,10 @@
     if (!products) products = [];
 
     var lines = id ? (await items(id)).map(function (r) {
-      return { product_id: r.product_id, quantity: r.quantity, unit_price: r.unit_price };
+      return { product_id: r.product_id, quantity: r.quantity, unit_price: r.unit_price, touchedPrice: true };
     }) : [];
+
+    var b2bList = (Admin.b2b && Admin.b2b.getRecords) ? Admin.b2b.getRecords() : [];
 
     ui.modal({
       title: id ? 'Sửa đơn hàng #' + id : 'Tạo đơn hàng mới',
@@ -457,6 +544,24 @@
       static: true,
       body:
         '<form id="ordForm" novalidate>' +
+          (b2bList.length ? (
+            '<div class="p-2 mb-3 rounded-3 bg-primary-subtle border border-primary-subtle">' +
+              '<div class="d-flex flex-wrap align-items-center justify-content-between gap-2">' +
+                '<div class="fs-12 fw-bold text-primary-emphasis"><i class="bi bi-briefcase-fill me-1"></i>Liên kết nhanh CRM B2B (Tự động nạp Hồ sơ KH &amp; Giỏ hàng Giá sỉ 3 Bậc MOQ):</div>' +
+                '<div class="d-flex gap-2 flex-grow-1" style="max-width:620px">' +
+                  '<select class="form-select form-select-sm" id="o-b2b-preset">' +
+                    '<option value="">— Chọn Doanh nghiệp B2B (36 KH) để nạp nhanh giỏ hàng —</option>' +
+                    b2bList.map(function (r) {
+                      return '<option value="' + esc(r.code) + '">[' + esc(r.code) + '] ' + esc(r.company) + ' (' + (r.expectedVolume || 0) + 'c · ' + esc(r.mainProduct || '') + ')</option>';
+                    }).join('') +
+                  '</select>' +
+                  '<button type="button" class="btn btn-sm btn-primary text-nowrap" id="btnLoadB2BPreset">' +
+                    '<i class="bi bi-magic me-1"></i>Nạp Giỏ B2B' +
+                  '</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>'
+          ) : '') +
           '<div class="row g-3 mb-3">' +
             '<div class="col-md-5">' +
               '<label class="form-label" for="o-user">Khách hàng <span class="text-danger">*</span></label>' +
@@ -595,6 +700,64 @@
           if (last) last.focus();
         });
 
+        var btnPreset = el.querySelector('#btnLoadB2BPreset');
+        var selPreset = el.querySelector('#o-b2b-preset');
+        if (btnPreset && selPreset && Admin.b2b) {
+          btnPreset.addEventListener('click', async function () {
+            var code = selPreset.value;
+            if (!code) {
+              ui.toast('Vui lòng chọn một Doanh nghiệp B2B trong danh sách.', 'warn');
+              return;
+            }
+            var rec = b2bList.find(function (r) { return r.code === code; });
+            if (!rec) return;
+
+            btnPreset.disabled = true;
+            try {
+              var b2bUserId = await Admin.b2b.ensureCrmCustomerProfile(rec);
+              var userSel = el.querySelector('#o-user');
+              if (b2bUserId && userSel) {
+                var optExists = Array.prototype.some.call(userSel.options, function (opt) {
+                  return String(opt.value) === String(b2bUserId);
+                });
+                if (!optExists) {
+                  var newOpt = document.createElement('option');
+                  newOpt.value = b2bUserId;
+                  newOpt.textContent = '[' + rec.code + '] ' + rec.company + ' (' + rec.code.toLowerCase() + '@b2b.vugiaphat.vn)';
+                  userSel.appendChild(newOpt);
+                }
+                userSel.value = String(b2bUserId);
+              }
+
+              var skuMap = await Admin.b2b.resolveB2BSkuMap();
+              var { data: freshProds } = await supabase.from('product').select('id, name, price, image').order('name');
+              if (freshProds && freshProds.length) {
+                products = freshProds;
+                priceById = {};
+                products.forEach(function (p) { priceById[p.id] = p.price; });
+              }
+
+              var defItems = Admin.b2b.getDefaultOrderItemsForRecord(rec);
+              var calc = Admin.b2b.calculateMultiProductOrder(defItems, { policy: rec.policy });
+              lines = calc.lines.map(function (ln) {
+                return {
+                  product_id: (skuMap.bySku && skuMap.bySku[ln.sku]) || skuMap.fallbackProductId || null,
+                  quantity: ln.qty,
+                  unit_price: ln.netUnitPrice,
+                  touchedPrice: true
+                };
+              }).filter(function (l) { return l.product_id; });
+
+              draw();
+              ui.toast('Đã nạp giỏ hàng B2B của ' + rec.code + ' (' + calc.totalVolume + ' cuộn · Giá sỉ ' + calc.effectiveOrderTier.shortLabel + ').', 'ok');
+            } catch (errPreset) {
+              ui.toast('Lỗi nạp giỏ hàng B2B: ' + errPreset.message, 'err');
+            } finally {
+              btnPreset.disabled = false;
+            }
+          });
+        }
+
         el.querySelector('[data-save]').addEventListener('click', function () {
           saveOrder(el, id, lines, close);
         });
@@ -674,10 +837,24 @@
       var { error: insItemsErr } = await supabase.from('order_item').insert(itemsToInsert);
       if (insItemsErr) throw insItemsErr;
 
+      if (Admin.b2b && Admin.b2b.syncOrderStatusToCrm) {
+        var totalUnits = clean.reduce(function (s, l) { return s + (Number(l.quantity) || 0); }, 0);
+        var selUserOpt = form.elements.user_id.selectedOptions && form.elements.user_id.selectedOptions[0];
+        var selUserText = selUserOpt ? selUserOpt.textContent : '';
+        Admin.b2b.syncOrderStatusToCrm(orderId, status, {
+          user_id: userId,
+          fullname: selUserText,
+          order_date: date,
+          total_amount: total,
+          qty: totalUnits
+        });
+      }
+
       Admin._lastOrderId = orderId;
       close();
       ui.toast(id ? 'Đã lưu đơn hàng #' + id + '.'
                   : 'Đã tạo đơn hàng #' + Admin._lastOrderId + '.', 'ok');
+      Admin.refreshBadges();
       Admin.reload();
     } catch (err) {
       ui.toast('Không lưu được đơn hàng: ' + err.message, 'err');
@@ -714,7 +891,12 @@
         return;
       }
 
+      if (Admin.b2b && Admin.b2b.syncOrderStatusToCrm) {
+        Admin.b2b.syncOrderStatusToCrm(id, null, null, true);
+      }
+
       ui.toast('Đã xóa đơn hàng #' + id + '.', 'ok');
+      Admin.refreshBadges();
       Admin.reload();
     });
   }

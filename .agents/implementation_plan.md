@@ -225,3 +225,29 @@ graph TD
 > [!IMPORTANT]
 > **Sprint 1 là prerequisite** của tất cả Sprint sau. `footer.js` và GTM container phải hoàn thành trước để Sprint 2–4 sử dụng.
 > Sprint 3 phụ thuộc Sprint 2 vì cần bảng `lead` đã tạo để module `page-leads.js` hoạt động.
+
+---
+
+## SPRINT 5 — Quản lý Đơn hàng B2B Đa sản phẩm (3 Bậc MOQ) & Liên kết 2 chiều Lịch sử Đơn hàng (`#/crm` ↔ `#/orders`)
+
+> **Trạng thái:** ✅ Đã triển khai hoàn tất (11/2026)
+> **Mục tiêu:** Giải bài toán tính giá vốn, báo giá 3 bậc MOQ và lợi nhuận ròng cho đơn hàng B2B đa sản phẩm (Multi-SKU), đồng thời liên thông hai chiều giữa CRM B2B (`#/crm`) và Phân hệ Đơn hàng (`#/orders`) trên Supabase.
+
+### 5.1. Động cơ Tính giá vốn & Báo giá 3 Bậc cho Đơn hàng Đa sản phẩm (`admin/js/b2b-crm-data.js`)
+- [x] Hỗ trợ 3 phương án xét bậc MOQ cho giỏ hàng nhiều mặt hàng (`multiProductTierMode`):
+  - **Phương án 1 (`COMBINED_VOL` - Khuyến nghị):** Gộp tổng số cuộn của toàn bộ các mã SP trong đơn để mở mức chiết khấu chung (Bậc 1 / Bậc 2 -4% / Bậc 3 -8%).
+  - **Phương án 2 (`MOV_GUARD` - An toàn vốn):** Gộp tổng số cuộn kết hợp chốt chặn Giá trị đơn hàng tối thiểu (`tier2MinOrderValue`, `tier3MinOrderValue`).
+  - **Phương án 3 (`PER_SKU` - Độc lập từng mã):** Xét bậc MOQ riêng biệt theo số lượng từng dòng sản phẩm.
+- [x] Hàm `calculateMultiProductOrder(items, options)` bóc tách chi tiết từng dòng: Giá vốn xưởng, Giá Bậc 1, % CK, Đơn giá sau CK, Phụ phí xe tải, Chi phí vốn lưu động theo ngày công nợ, Lợi nhuận ròng và Biên lợi nhuận ròng tổng hợp.
+
+### 5.2. Cầu nối Đồng bộ 2 chiều CRM B2B ↔ Supabase Orders (`admin/js/b2b-crm-data.js`)
+- [x] **`ensureCrmCustomerProfile(rec)`**: Tự động kiểm tra/khởi tạo hồ sơ khách hàng B2B trong bảng `profiles` (`[KH01] Công ty... — SĐT`) và lưu `supabaseUserId`.
+- [x] **`resolveB2BSkuMap()`**: Tự động ánh xạ hoặc khởi tạo 6 mã SKU chuẩn B2B (`PE-01..03`, `OPP-01..03`) trong bảng `product` của Supabase.
+- [x] **`createLinkedB2BOrder(recCode, ordLines, orderMeta)`**: Tạo bản ghi thực trong bảng `order` & `order_item` (Supabase), đồng thời lưu vào mảng `rec.orderHistory` của khách hàng B2B.
+- [x] **`syncOrderStatusToCrm(...)` & `syncOrdersFromSupabase()`**: Đồng bộ tức thì khi đổi trạng thái đơn (`pending`, `paid`, `shipped`, `cancelled`), chỉnh sửa dòng hàng hoặc xóa đơn từ `#/orders` về Sổ Công Nợ & Lịch sử Đơn hàng CRM B2B (và tự động đẩy các đơn B2B cục bộ lên Supabase).
+
+### 5.3. Nâng cấp Giao diện CRM B2B (`admin/js/page-crm.js`) & Phân hệ Đơn hàng (`admin/js/page-orders.js`)
+- [x] **Bước 6 (`6. Tính Giá vốn & Báo giá 3 Bậc`)**: Tích hợp Bộ Mô phỏng Đơn hàng Đa sản phẩm (Multi-SKU Order Builder), nút mở nhanh `Lịch sử Đơn (X)` của khách hàng đang chọn, và Sổ Theo Dõi Chu Kỳ Re-order & Lịch sử Đơn hàng ngay bên dưới.
+- [x] **Modal Sổ Lịch sử Đơn hàng B2B (`openCustomerOrderHistoryModal`)**: Thống kê tổng số đơn, sản lượng lũy kế, doanh thu lũy kế, công nợ chờ thu; xem chi tiết từng mặt hàng trong mỗi lần đặt; đổi trạng thái đơn trực tiếp; và nút **Đặt lại đơn này (1-Click Re-order)**.
+- [x] **Phân hệ Đơn hàng (`#/orders`)**: Hiển thị huy hiệu `KHxx · B2B`, trạng thái công nợ, nút mở nhanh **Hồ sơ 360°** và **Lịch sử B2B**; tích hợp thanh **Nạp nhanh Giỏ hàng B2B (36 Doanh nghiệp)** ngay trong cửa sổ Tạo/Sửa đơn hàng (`openEditor`).
+

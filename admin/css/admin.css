@@ -704,4 +704,163 @@ body.login-page {
   box-shadow: 0 0 0 2px #BFDBFE;
 }
 
+/* --------------------------------------------------------------------------
+   13. MẪU PHIẾU BÁO GIÁ SỈ B2B CHUẨN IN ẤN (THEO MẪU BÁO GIÁ TRUYỀN THỐNG)
+   -------------------------------------------------------------------------- */
+.vgp-quote-paper {
+  font-family: "Times New Roman", Times, Georgia, serif;
+  color: #000;
+  background: #fff;
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 28px 36px;
+  line-height: 1.45;
+  font-size: 15px;
+  border: 1px solid #d1d5db;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+}
+.vgp-quote-paper .vgp-q-company {
+  font-size: 19px;
+  font-weight: 700;
+  color: #000;
+  margin-bottom: 3px;
+}
+.vgp-quote-paper .vgp-q-meta {
+  font-size: 14.5px;
+  color: #000;
+  line-height: 1.42;
+}
+.vgp-quote-paper .vgp-q-title {
+  font-size: 22px;
+  font-weight: 700;
+  text-transform: uppercase;
+  text-align: center;
+  margin: 20px 0 6px;
+  letter-spacing: 0.02em;
+  color: #000;
+}
+.vgp-quote-paper .vgp-q-dear {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 14px;
+  color: #000;
+}
+.vgp-quote-paper .vgp-q-intro {
+  font-size: 15px;
+  font-style: italic;
+  margin-bottom: 6px;
+  color: #000;
+}
+.vgp-quote-table {
+  width: 100%;
+  border-collapse: collapse;
+  border: 1.5px solid #000;
+  margin-bottom: 10px;
+  font-size: 15px;
+  color: #000;
+}
+.vgp-quote-table th,
+.vgp-quote-table td {
+  border: 1px solid #000 !important;
+  padding: 8px 10px;
+  vertical-align: middle;
+  color: #000;
+}
+.vgp-quote-table thead th.q-head-green {
+  background-color: #D8E4BC !important;
+  font-weight: 700;
+  text-align: center;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+.vgp-quote-table thead th.q-head-peach {
+  background-color: #FCD5B4 !important;
+  font-weight: 700;
+  text-align: center;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+.vgp-quote-table tbody td {
+  background-color: #fff;
+}
+.vgp-quote-paper .vgp-q-notes-title {
+  font-weight: 700;
+  font-style: italic;
+  text-decoration: underline;
+  margin-top: 8px;
+  margin-bottom: 4px;
+  font-size: 15px;
+}
+.vgp-quote-paper .vgp-q-notes-list {
+  list-style: none;
+  padding-left: 36px;
+  margin-bottom: 8px;
+  font-style: italic;
+  font-size: 15px;
+  line-height: 1.55;
+}
+.vgp-quote-paper .vgp-q-contact {
+  padding-left: 36px;
+  font-weight: 700;
+  font-style: italic;
+  font-size: 15.5px;
+  margin-top: 6px;
+}
+.vgp-quote-paper .vgp-q-sign {
+  text-align: right;
+  padding-right: 48px;
+  margin-top: 10px;
+  font-weight: 700;
+  font-style: italic;
+  font-size: 15.5px;
+}
+
+/* Mẫu in báo giá: ẩn trên màn hình, chỉ hiện khi In / Lưu PDF */
+.vgp-print-only { display: none; }
+
+@media print {
+  .vgp-print-only { display: block !important; }
+  #crmPrintableQuoteArea { display: none !important; }
+  body.admin {
+    background: #fff !important;
+  }
+  .admin-sidebar,
+  .admin-topbar,
+  .admin-backdrop,
+  .db-banner,
+  #adminView,
+  .modal-backdrop,
+  .d-print-none {
+    display: none !important;
+  }
+  #crmPrintableQuoteModal {
+    position: static !important;
+    display: block !important;
+    opacity: 1 !important;
+    overflow: visible !important;
+  }
+  #crmPrintableQuoteModal .modal-dialog {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  #crmPrintableQuoteModal .modal-content {
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+  #crmPrintableQuoteModal .modal-body {
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+  .vgp-quote-paper {
+    border: 0 !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}
+
+
 

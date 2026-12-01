@@ -75,10 +75,24 @@
     Object.keys(pages).forEach(function (name) {
       var el = $('[data-badge="' + name + '"]');
       if (!el) return;
-      var n = 0;
-      try { n = pages[name].badge ? Number(pages[name].badge()) || 0 : 0; } catch (e) { n = 0; }
-      el.textContent = n > 99 ? '99+' : String(n);
-      el.classList.toggle('d-none', n <= 0);
+      try {
+        var res = pages[name].badge ? pages[name].badge() : 0;
+        if (res && typeof res.then === 'function') {
+          res.then(function (val) {
+            var n = Number(val) || 0;
+            el.textContent = n > 99 ? '99+' : String(n);
+            el.classList.toggle('d-none', n <= 0);
+          }).catch(function () {
+            el.classList.add('d-none');
+          });
+        } else {
+          var n = Number(res) || 0;
+          el.textContent = n > 99 ? '99+' : String(n);
+          el.classList.toggle('d-none', n <= 0);
+        }
+      } catch (e) {
+        el.classList.add('d-none');
+      }
     });
   }
   Admin.refreshBadges = refreshBadges;

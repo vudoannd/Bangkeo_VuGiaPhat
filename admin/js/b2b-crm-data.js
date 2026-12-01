@@ -508,6 +508,9 @@
     tier2CreditDays: 15,            // Số ngày công nợ Bậc 2
     tier3DiscountPct: 8.0,          // % CK Bậc 3 (800-1000+ cuộn)
     tier3CreditDays: 30,            // Số ngày công nợ Bậc 3
+    multiProductTierMode: 'COMBINED_VOL', // COMBINED_VOL | MOV_GUARD | PER_SKU
+    tier2MinOrderValue: 15000000,   // Ngưỡng giá trị đơn tối thiểu mở Bậc 2 (Phương án 2)
+    tier3MinOrderValue: 30000000,   // Ngưỡng giá trị đơn tối thiểu mở Bậc 3 (Phương án 2)
     products: [
       {
         code: 'PE-01',
@@ -575,6 +578,131 @@
       if (!r.assignedSales) {
         r.assignedSales = getSalesRepInfo(r).id;
       }
+      if (!Array.isArray(r.orderHistory)) {
+        r.orderHistory = [];
+      }
+      if (!Array.isArray(r.quoteHistory)) {
+        r.quoteHistory = [];
+      }
+      // Tự động phục hồi lịch sử đơn hàng cho các Deal đã chốt đơn hoặc đã tạo đơn ở phiên bản trước
+      if ((Number(r.orderCount) > 0 || r.status === 'Đã chốt đơn') && r.orderHistory.length === 0) {
+        try {
+          var defItems = getDefaultOrderItemsForRecord(r);
+          var calc = calculateMultiProductOrder(defItems, { policy: r.policy });
+          var mappedLines = calc.lines.map(function (ln) {
+            return {
+              sku: ln.sku,
+              name: ln.name,
+              qty: ln.qty,
+              unitPrice: ln.netUnitPrice,
+              subtotal: ln.lineRevenue
+            };
+          });
+          var latestDate = r.lastOrderDate || addDaysIso(0);
+          var isPaidNow = String(r.paymentStatus || '').indexOf('Đã thu') !== -1 || calc.creditDays === 0;
+          var count = Math.max(1, Number(r.orderCount) || 1);
+          var cumRev = Number(r.cumulativeRevenue) || calc.totalRevenue || 0;
+
+          r.orderHistory.push({
+            orderId: 'B2B-' + r.code + '-' + String(count).padStart(2, '0'),
+            orderDate: latestDate,
+            orderDateTime: latestDate + ' 09:30:00',
+            status: isPaidNow ? 'paid' : 'pending',
+            qty: calc.totalVolume || Number(r.expectedVolume) || 0,
+            unitPrice: calc.avgNetUnitPrice || 0,
+            totalAmount: calc.totalRevenue || cumRev,
+            items: mappedLines,
+            creditDays: calc.creditDays,
+            creditDueDate: r.creditDueDate || (calc.creditDays > 0 ? addDaysIso(calc.creditDays) : latestDate),
+            paymentStatus: r.paymentStatus || (calc.creditDays > 0 ? 'Trong hạn công nợ (' + calc.creditDays + 'N)' : 'Đã thu COD'),
+            note: r.lastOrderNote || ''
+          });
+
+          if (count > 1 && cumRev > calc.totalRevenue) {
+            var prevRev = Math.max(calc.totalRevenue, cumRev - calc.totalRevenue);
+            var prevDate = addDaysIso(-(Number(r.reorderCycleDays) || 25));
+            r.orderHistory.push({
+              orderId: 'B2B-' + r.code + '-01',
+              orderDate: prevDate,
+              orderDateTime: prevDate + ' 08:30:00',
+              status: 'paid',
+              qty: Number(r.expectedVolume) || calc.totalVolume || 500,
+              unitPrice: Math.round(prevRev / (Number(r.expectedVolume) || calc.totalVolume || 500)),
+              totalAmount: prevRev,
+              items: getDefaultOrderItemsForRecord({ code: r.code, mainProduct: r.mainProduct, expectedVolume: r.expectedVolume }).map(function (it) {
+                var pCfg = getPricingConfig().products.find(function (p) { return p.code === it.sku; });
+                var uPrice = pCfg ? pCfg.tier1BasePrice : 20000;
+                return {
+                  sku: it.sku,
+                  name: pCfg ? pCfg.name : it.sku,
+                  qty: it.qty,
+                  unitPrice: uPrice,
+                  subtotal: it.qty * uPrice
+                };
+              }),
+              creditDays: 0,
+              creditDueDate: prevDate,
+              paymentStatus: 'Đã thu đủ (' + prevDate + ')',
+              note: 'Đơn đặt hàng kỳ trước'
+            });
+          }
+        } catch (errRestore) {}
+      }
+
+      // Tự động phục hồi lịch sử báo giá cơ sở cho các Deal ở Bước 5 (Đang báo giá) hoặc Bước 6 (Đã chốt đơn)
+      if ((r.status === 'Đang báo giá / Thương lượng' || r.status === 'Đã chốt đơn' || (Array.isArray(r.orderHistory) && r.orderHistory.length > 0)) && r.quoteHistory.length === 0) {
+        try {
+          var qDefItems = getDefaultOrderItemsForRecord(r);
+          var qCalc = calculateMultiProductOrder(qDefItems, { policy: r.policy });
+          var qDate = r.lastQuoteDate || r.lastOrderDate || r.sampleSentDate || addDaysIso(0);
+          var qExp = addDaysIso(15);
+          var isWon = r.status === 'Đã chốt đơn' || (Array.isArray(r.orderHistory) && r.orderHistory.length > 0);
+          var vatPctInit = 8;
+          var subTot = qCalc.totalRevenue || 0;
+          var vatAmt = Math.round(subTot * (vatPctInit / 100));
+          var totVat = subTot + vatAmt;
+
+          r.quoteHistory.push({
+            quoteId: 'BG-' + r.code + '-' + String(qDate).replace(/-/g, '') + '-01',
+            quoteDate: qDate,
+            quoteDateTime: qDate + ' 09:00:00',
+            validDays: 15,
+            validText: '15 ngày',
+            expiryDate: qExp,
+            status: isWon ? 'accepted' : 'sent',
+            channel: 'Báo giá chuẩn B2B',
+            tierMode: qCalc.mode || 'COMBINED_VOL',
+            tierCode: qCalc.effectiveOrderTier ? qCalc.effectiveOrderTier.code : 'TIER-1',
+            tierLabel: qCalc.effectiveOrderTier ? qCalc.effectiveOrderTier.shortLabel : 'Bậc 1',
+            discountPct: qCalc.effectiveDiscountPct || 0,
+            totalVolume: qCalc.totalVolume || Number(r.expectedVolume) || 0,
+            baseOrderValue: qCalc.baseOrderValue || subTot,
+            totalDiscountSaved: qCalc.totalDiscountSaved || 0,
+            subTotal: subTot,
+            vatPct: vatPctInit,
+            vatAmount: vatAmt,
+            totalWithVat: totVat,
+            netProfit: qCalc.totalNetProfit || 0,
+            marginPct: qCalc.weightedMarginPct || 0,
+            creditDays: qCalc.creditDays || 0,
+            policy: r.policy || 'COD',
+            truckSchedule: getRecommendedTruckSchedule(r),
+            items: qCalc.lines.map(function (ln) {
+              return {
+                sku: ln.sku,
+                name: ln.name,
+                qty: ln.qty,
+                basePrice: ln.basePrice,
+                discountPct: ln.discountPct,
+                netUnitPrice: ln.netUnitPrice,
+                subtotal: ln.lineRevenue
+              };
+            }),
+            note: r.notes || '',
+            convertedOrderId: (isWon && r.orderHistory && r.orderHistory[0]) ? r.orderHistory[0].orderId : null
+          });
+        } catch (errQRestore) {}
+      }
     });
     return list;
   }
@@ -590,9 +718,43 @@
     return ensureSalesAssigned(JSON.parse(JSON.stringify(DEFAULT_CRM_RECORDS)));
   }
 
-  function saveRecords(records) {
+  var _syncSettingsTimer = null;
+
+  async function upsertSettingToSupabase(key, valObj) {
+    var sb = window.supabaseClient;
+    if (!sb || typeof sb.from !== 'function') return false;
+    var strVal = typeof valObj === 'string' ? valObj : JSON.stringify(valObj);
+    try {
+      var { data: existing } = await sb.from('settings').select('key').eq('key', key).maybeSingle();
+      if (existing && existing.key) {
+        var { error: updErr } = await sb.from('settings').update({ value: strVal }).eq('key', key);
+        if (!updErr) return true;
+      } else {
+        var { error: insErr } = await sb.from('settings').insert([{ key: key, value: strVal }]);
+        if (!insErr) return true;
+      }
+    } catch (e) {
+      console.warn('upsertSettingToSupabase warning (' + key + '):', e);
+    }
+    return false;
+  }
+
+  function scheduleCloudSync() {
+    if (_syncSettingsTimer) clearTimeout(_syncSettingsTimer);
+    _syncSettingsTimer = setTimeout(function () {
+      try {
+        var rawRecs = localStorage.getItem(STORAGE_KEY_CRM);
+        var rawCfg = localStorage.getItem(STORAGE_KEY_PRICING);
+        if (rawRecs) upsertSettingToSupabase(STORAGE_KEY_CRM, rawRecs);
+        if (rawCfg) upsertSettingToSupabase(STORAGE_KEY_PRICING, rawCfg);
+      } catch (e) {}
+    }, 350);
+  }
+
+  function saveRecords(records, skipCloud) {
     try {
       localStorage.setItem(STORAGE_KEY_CRM, JSON.stringify(ensureSalesAssigned(records)));
+      if (!skipCloud) scheduleCloudSync();
     } catch (e) {}
   }
 
@@ -653,15 +815,21 @@
       var raw = localStorage.getItem(STORAGE_KEY_PRICING);
       if (raw) {
         var parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.products)) return parsed;
+        if (parsed && Array.isArray(parsed.products)) {
+          if (!parsed.multiProductTierMode) parsed.multiProductTierMode = DEFAULT_PRICING_CONFIG.multiProductTierMode;
+          if (!parsed.tier2MinOrderValue) parsed.tier2MinOrderValue = DEFAULT_PRICING_CONFIG.tier2MinOrderValue;
+          if (!parsed.tier3MinOrderValue) parsed.tier3MinOrderValue = DEFAULT_PRICING_CONFIG.tier3MinOrderValue;
+          return parsed;
+        }
       }
     } catch (e) {}
     return JSON.parse(JSON.stringify(DEFAULT_PRICING_CONFIG));
   }
 
-  function savePricingConfig(cfg) {
+  function savePricingConfig(cfg, skipCloud) {
     try {
       localStorage.setItem(STORAGE_KEY_PRICING, JSON.stringify(cfg));
+      if (!skipCloud) scheduleCloudSync();
     } catch (e) {}
   }
 
@@ -1016,11 +1184,261 @@
   }
 
   /**
+   * Suy luận cơ cấu Giỏ hàng Đa sản phẩm mặc định (Order Items) từ hồ sơ khách hàng
+   * nếu khách hàng chưa khai báo chi tiết từng dòng sản phẩm (rec.orderItems).
+   */
+  function getDefaultOrderItemsForRecord(rec) {
+    if (rec && Array.isArray(rec.orderItems) && rec.orderItems.length > 0) {
+      var valid = rec.orderItems.filter(function (it) { return it && it.sku && (Number(it.qty) || 0) > 0; });
+      if (valid.length > 0) {
+        return JSON.parse(JSON.stringify(valid));
+      }
+    }
+
+    var vol = Math.max(50, Number(rec && rec.expectedVolume) || 500);
+    var skuCode = (rec && rec.primarySku) || 'AUTO';
+    var prodStr = String((rec && rec.mainProduct) || '').toLowerCase();
+
+    if (skuCode && skuCode !== 'AUTO' && skuCode !== 'MIX_PE_OPP') {
+      return [{ sku: skuCode, qty: vol }];
+    }
+
+    var hasPE = prodStr.indexOf('pe') !== -1 || prodStr.indexOf('màng') !== -1;
+    var hasOPP = prodStr.indexOf('opp') !== -1 || prodStr.indexOf('băng keo') !== -1 || prodStr.indexOf('đại lý') !== -1;
+    var isColdOrHeavy = prodStr.indexOf('lạnh') !== -1 || prodStr.indexOf('ẩm') !== -1 || prodStr.indexOf('nặng') !== -1 || prodStr.indexOf('phân bón') !== -1 || prodStr.indexOf('bao tải') !== -1;
+    var isSofaOrWide = prodStr.indexOf('sofa') !== -1 || prodStr.indexOf('nội thất') !== -1 || prodStr.indexOf('khổ rộng') !== -1 || prodStr.indexOf('lớn') !== -1 || prodStr.indexOf('máy') !== -1;
+    var isAgency = prodStr.indexOf('đại lý') !== -1;
+
+    var peSku = isSofaOrWide ? 'PE-02' : (isColdOrHeavy ? 'PE-03' : 'PE-01');
+    var oppSku = isAgency ? 'OPP-02' : 'OPP-01';
+
+    if ((hasPE && hasOPP) || skuCode === 'MIX_PE_OPP' || (!hasPE && !hasOPP)) {
+      var peQty = Math.max(50, Math.round((vol * 0.35) / 10) * 10);
+      if (peQty >= vol) peQty = Math.round(vol * 0.35);
+      var oppQty = Math.max(0, vol - peQty);
+      if (isAgency && oppQty >= 200) {
+        var opp1Qty = Math.round((oppQty * 0.6) / 10) * 10;
+        var opp2Qty = Math.max(0, oppQty - opp1Qty);
+        return [
+          { sku: peSku, qty: peQty },
+          { sku: 'OPP-01', qty: opp1Qty },
+          { sku: 'OPP-02', qty: opp2Qty }
+        ];
+      }
+      return [
+        { sku: peSku, qty: peQty },
+        { sku: oppSku, qty: oppQty }
+      ];
+    }
+
+    if (hasPE && !hasOPP) {
+      return [{ sku: peSku, qty: vol }];
+    }
+    return [{ sku: oppSku, qty: vol }];
+  }
+
+  /**
+   * Động cơ Tính Giá vốn, Báo giá 3 Bậc MOQ, Chi phí Công nợ & Biên Lợi nhuận ròng
+   * cho Đơn hàng Đa sản phẩm (Multi-SKU Order).
+   *
+   * Hỗ trợ 3 phương thức xét Bậc MOQ (mode):
+   *   - COMBINED_VOL (Phương án 1 - Khuyến nghị): Gộp tổng số cuộn của tất cả SP trong đơn để xét Bậc MOQ chung.
+   *   - MOV_GUARD (Phương án 2): Gộp tổng số cuộn nhưng kèm điều kiện Giá trị đơn tối thiểu (MOV) để chống lách MOQ bằng SP giá rẻ.
+   *   - PER_SKU (Phương án 3): Xét Bậc MOQ độc lập trên số lượng của từng mã sản phẩm.
+   */
+  function calculateMultiProductOrder(items, options) {
+    var cfg = getPricingConfig();
+    var opts = options || {};
+    var mode = opts.mode || cfg.multiProductTierMode || 'COMBINED_VOL';
+    var products = cfg.products || [];
+    var truckFee = Number(cfg.truckFeePerRoll) || 500;
+    var capRateMonthly = Number(cfg.workingCapitalRateMonthly) || 1.2;
+    var t2Disc = Number(cfg.tier2DiscountPct) || 4;
+    var t3Disc = Number(cfg.tier3DiscountPct) || 8;
+    var t2Mov = Number(cfg.tier2MinOrderValue) || 15000000;
+    var t3Mov = Number(cfg.tier3MinOrderValue) || 30000000;
+
+    var rawItems = Array.isArray(items) ? items : [];
+    var totalVolume = 0;
+    var baseOrderValue = 0;
+
+    var normalized = rawItems.map(function (it) {
+      var prod = products.find(function (p) { return p.code === it.sku; }) || products[0] || {
+        code: it.sku || 'PE-01',
+        name: it.name || 'Sản phẩm B2B',
+        factoryCost: 92000,
+        tier1BasePrice: 115000
+      };
+      var qty = Math.max(0, Number(it.qty) || 0);
+      var basePrice = Number(prod.tier1BasePrice) || 0;
+      var factoryCost = Number(prod.factoryCost) || 0;
+      totalVolume += qty;
+      baseOrderValue += qty * basePrice;
+      return {
+        sku: prod.code,
+        name: prod.name,
+        targetIndustries: prod.targetIndustries || '',
+        qty: qty,
+        factoryCost: factoryCost,
+        basePrice: basePrice
+      };
+    }).filter(function (x) { return x.qty > 0; });
+
+    var combinedTier = getTierInfo(totalVolume);
+    var effectiveOrderTier = combinedTier;
+    var movDowngradeReason = '';
+
+    if (mode === 'MOV_GUARD') {
+      if (combinedTier.code === 'TIER-3' && baseOrderValue < t3Mov) {
+        if (totalVolume >= 500 && baseOrderValue >= t2Mov) {
+          effectiveOrderTier = getTierInfo(500);
+          movDowngradeReason = 'Tổng SL đạt ' + totalVolume + 'c (Bậc 3) nhưng giá trị đơn gốc (' + baseOrderValue.toLocaleString('vi-VN') + 'đ) chưa đạt ngưỡng MOV Bậc 3 (' + t3Mov.toLocaleString('vi-VN') + 'đ) → Áp dụng Bậc 2.';
+        } else {
+          effectiveOrderTier = getTierInfo(300);
+          movDowngradeReason = 'Tổng SL đạt ' + totalVolume + 'c nhưng giá trị đơn gốc (' + baseOrderValue.toLocaleString('vi-VN') + 'đ) chưa đạt ngưỡng MOV Bậc 2 (' + t2Mov.toLocaleString('vi-VN') + 'đ) → Áp dụng Bậc 1 (COD).';
+        }
+      } else if (combinedTier.code === 'TIER-2' && baseOrderValue < t2Mov) {
+        effectiveOrderTier = getTierInfo(300);
+        movDowngradeReason = 'Tổng SL đạt ' + totalVolume + 'c (Bậc 2) nhưng giá trị đơn gốc (' + baseOrderValue.toLocaleString('vi-VN') + 'đ) chưa đạt ngưỡng MOV Bậc 2 (' + t2Mov.toLocaleString('vi-VN') + 'đ) → Áp dụng Bậc 1 (COD).';
+      }
+    }
+
+    // Xác định số ngày công nợ của cả đơn hàng
+    var creditDays = effectiveOrderTier.code === 'TIER-3' ? (Number(cfg.tier3CreditDays) || 30) :
+                     (effectiveOrderTier.code === 'TIER-2' ? (Number(cfg.tier2CreditDays) || 15) : 0);
+
+    if (typeof opts.creditDays === 'number' && isFinite(opts.creditDays)) {
+      creditDays = opts.creditDays;
+    } else if (opts.policy) {
+      var polLower = String(opts.policy || '').toLowerCase();
+      if (polLower.indexOf('cod') !== -1) creditDays = 0;
+      else if (polLower.indexOf('30 ngày') !== -1) creditDays = 30;
+      else if (polLower.indexOf('15 ngày') !== -1 || polLower.indexOf('gối đầu') !== -1) creditDays = Math.max(creditDays, 15);
+    }
+
+    var totalRevenue = 0;
+    var totalFactoryCost = 0;
+    var totalTruckFee = 0;
+    var totalCapitalCost = 0;
+    var totalNetProfit = 0;
+    var totalDiscountSaved = 0;
+
+    var lineRows = normalized.map(function (line) {
+      var lineTier = mode === 'PER_SKU' ? getTierInfo(line.qty) : effectiveOrderTier;
+      var discPct = lineTier.code === 'TIER-3' ? t3Disc : (lineTier.code === 'TIER-2' ? t2Disc : 0);
+      var netUnitPrice = Math.round(line.basePrice * (1 - discPct / 100));
+      var capitalCostPerRoll = Math.round(netUnitPrice * (capRateMonthly / 100) * (creditDays / 30));
+      var netProfitPerRoll = netUnitPrice - line.factoryCost - truckFee - capitalCostPerRoll;
+      var lineMarginPct = netUnitPrice > 0 ? Math.round((netProfitPerRoll / netUnitPrice) * 1000) / 10 : 0;
+
+      var lineRevenue = line.qty * netUnitPrice;
+      var lineBaseRevenue = line.qty * line.basePrice;
+      var lineFactoryCost = line.qty * line.factoryCost;
+      var lineTruckCost = line.qty * truckFee;
+      var lineCapitalCost = line.qty * capitalCostPerRoll;
+      var lineNetProfit = line.qty * netProfitPerRoll;
+
+      totalRevenue += lineRevenue;
+      totalFactoryCost += lineFactoryCost;
+      totalTruckFee += lineTruckCost;
+      totalCapitalCost += lineCapitalCost;
+      totalNetProfit += lineNetProfit;
+      totalDiscountSaved += (lineBaseRevenue - lineRevenue);
+
+      return {
+        sku: line.sku,
+        name: line.name,
+        targetIndustries: line.targetIndustries,
+        qty: line.qty,
+        tier: lineTier,
+        factoryCost: line.factoryCost,
+        basePrice: line.basePrice,
+        discountPct: discPct,
+        netUnitPrice: netUnitPrice,
+        truckFeePerRoll: truckFee,
+        capitalCostPerRoll: capitalCostPerRoll,
+        netProfitPerRoll: netProfitPerRoll,
+        lineMarginPct: lineMarginPct,
+        lineRevenue: lineRevenue,
+        lineFactoryCost: lineFactoryCost,
+        lineTruckCost: lineTruckCost,
+        lineCapitalCost: lineCapitalCost,
+        lineNetProfit: lineNetProfit
+      };
+    });
+
+    var avgNetUnitPrice = totalVolume > 0 ? Math.round(totalRevenue / totalVolume) : 0;
+    var avgBaseUnitPrice = totalVolume > 0 ? Math.round(baseOrderValue / totalVolume) : 0;
+    var avgFactoryUnitCost = totalVolume > 0 ? Math.round(totalFactoryCost / totalVolume) : 0;
+    var avgCapitalCostPerRoll = totalVolume > 0 ? Math.round(totalCapitalCost / totalVolume) : 0;
+    var avgNetProfitPerRoll = totalVolume > 0 ? Math.round(totalNetProfit / totalVolume) : 0;
+    var effectiveDiscountPct = baseOrderValue > 0 ? Math.round((totalDiscountSaved / baseOrderValue) * 1000) / 10 : 0;
+    var weightedMarginPct = totalRevenue > 0 ? Math.round((totalNetProfit / totalRevenue) * 1000) / 10 : 0;
+
+    return {
+      mode: mode,
+      lines: lineRows,
+      totalVolume: totalVolume,
+      combinedTier: combinedTier,
+      effectiveOrderTier: effectiveOrderTier,
+      movDowngradeReason: movDowngradeReason,
+      creditDays: creditDays,
+      baseOrderValue: baseOrderValue,
+      totalDiscountSaved: totalDiscountSaved,
+      effectiveDiscountPct: effectiveDiscountPct,
+      totalRevenue: totalRevenue,
+      totalFactoryCost: totalFactoryCost,
+      totalTruckFee: totalTruckFee,
+      totalCapitalCost: totalCapitalCost,
+      totalNetProfit: totalNetProfit,
+      weightedMarginPct: weightedMarginPct,
+      avgBaseUnitPrice: avgBaseUnitPrice,
+      avgFactoryUnitCost: avgFactoryUnitCost,
+      avgNetUnitPrice: avgNetUnitPrice,
+      avgCapitalCostPerRoll: avgCapitalCostPerRoll,
+      avgNetProfitPerRoll: avgNetProfitPerRoll
+    };
+  }
+
+  /**
    * Ước tính Doanh thu kỳ vọng (VNĐ/tháng), Doanh thu Trọng số (Weighted Forecast VNĐ),
    * Chi phí vốn công nợ + xe tải và Lợi nhuận Ròng (Net Profit & Net Margin %) của từng Deal.
+   * Tự động ưu tiên tính theo Giỏ hàng Đa sản phẩm (rec.orderItems) nếu có.
    */
   function estimateDealFinancials(rec) {
     var cfg = getPricingConfig();
+    var meta = STAGE_META[rec.status] || STAGE_META['Chưa gọi'];
+
+    if (rec && Array.isArray(rec.orderItems) && rec.orderItems.length > 0) {
+      var multi = calculateMultiProductOrder(rec.orderItems, { policy: rec.policy });
+      if (multi.lines.length > 0 && multi.totalVolume > 0) {
+        var skuLabel = multi.lines.length === 1
+          ? multi.lines[0].sku
+          : ('ĐA SP (' + multi.lines.map(function (l) { return l.sku; }).join('+') + ')');
+        return {
+          skuCode: skuLabel,
+          isMultiProduct: multi.lines.length > 1,
+          orderItems: multi.lines,
+          multiCalc: multi,
+          factoryUnitCost: multi.avgFactoryUnitCost,
+          baseUnitPrice: multi.avgBaseUnitPrice,
+          discountPct: multi.effectiveDiscountPct,
+          netUnitPrice: multi.avgNetUnitPrice,
+          truckFeePerRoll: Number(cfg.truckFeePerRoll) || 500,
+          creditDays: multi.creditDays,
+          capitalCostPerRoll: multi.avgCapitalCostPerRoll,
+          netProfitPerRoll: multi.avgNetProfitPerRoll,
+          netMarginPct: multi.weightedMarginPct,
+          monthlyRevenue: multi.totalRevenue,
+          weightedRevenue: Math.round(multi.totalRevenue * meta.prob),
+          monthlyNetProfit: multi.totalNetProfit,
+          weightedNetProfit: Math.round(multi.totalNetProfit * meta.prob),
+          winProbPct: meta.probPct,
+          stageMeta: meta
+        };
+      }
+    }
+
     var vol = Number(rec.expectedVolume) || 0;
     var tier = getTierInfo(vol);
     var discPct = tier.code === 'TIER-3' ? (Number(cfg.tier3DiscountPct) || 8) :
@@ -1085,12 +1503,17 @@
 
     var monthlyRevenue = vol * netUnitPrice;
     var monthlyNetProfit = vol * netProfitPerRoll;
-    var meta = STAGE_META[rec.status] || STAGE_META['Chưa gọi'];
     var weightedRevenue = Math.round(monthlyRevenue * meta.prob);
     var weightedNetProfit = Math.round(monthlyNetProfit * meta.prob);
 
+    var defaultItems = getDefaultOrderItemsForRecord(rec);
+    var fallbackMulti = calculateMultiProductOrder(defaultItems, { policy: rec.policy, creditDays: creditDays });
+
     return {
       skuCode: skuCode,
+      isMultiProduct: defaultItems.length > 1,
+      orderItems: fallbackMulti.lines,
+      multiCalc: fallbackMulti,
       factoryUnitCost: baseBlendCost,
       baseUnitPrice: baseBlendPrice,
       discountPct: discPct,
@@ -1242,6 +1665,901 @@
     };
   }
 
+  /* ======================================================================
+   * CẦU NỐI ĐỒNG BỘ 2 CHIỀU: CRM B2B <-> PHÂN HỆ ĐƠN HÀNG SUPABASE (#/orders)
+   * ====================================================================== */
+
+  var _cachedSkuMap = null;
+
+  function extractCrmCodeFromText(text) {
+    if (!text) return null;
+    var m = String(text).match(/\[((?:KH|BD|BC|LA|WEB)\d{2,3})\]/i);
+    if (m && m[1]) return m[1].toUpperCase();
+    var m2 = String(text).match(/^((?:kh|bd|bc|la|web)\d{2,3})@b2b\.vugiaphat\.vn/i);
+    if (m2 && m2[1]) return m2[1].toUpperCase();
+    return null;
+  }
+
+  function findRecordByOrder(orderObj, recordsList) {
+    if (!orderObj) return null;
+    var list = recordsList || getRecords();
+    var ordIdStr = orderObj.id != null ? String(orderObj.id) : '';
+    var userIdStr = orderObj.user_id != null ? String(orderObj.user_id) : '';
+
+    // 1. Khớp theo orderId trong orderHistory
+    if (ordIdStr) {
+      for (var i = 0; i < list.length; i++) {
+        var hist = list[i].orderHistory;
+        if (Array.isArray(hist)) {
+          var foundHist = hist.find(function (h) { return h && String(h.orderId) === ordIdStr; });
+          if (foundHist) return { record: list[i], historyItem: foundHist };
+        }
+      }
+    }
+
+    // 2. Khớp theo supabaseUserId
+    if (userIdStr) {
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].supabaseUserId != null && String(list[j].supabaseUserId) === userIdStr) {
+          return { record: list[j], historyItem: null };
+        }
+      }
+    }
+
+    // 3. Khớp theo mã [KHxx] trong fullname hoặc email
+    var codeFromName = extractCrmCodeFromText(orderObj.fullname) || extractCrmCodeFromText(orderObj.email);
+    if (codeFromName) {
+      var byCode = list.find(function (r) { return r.code === codeFromName; });
+      if (byCode) return { record: byCode, historyItem: null };
+    }
+
+    // 4. Khớp theo tên công ty
+    if (orderObj.fullname) {
+      var cleanFull = String(orderObj.fullname).trim().toLowerCase();
+      var byComp = list.find(function (r) {
+        return r.company && cleanFull.indexOf(String(r.company).trim().toLowerCase()) !== -1;
+      });
+      if (byComp) return { record: byComp, historyItem: null };
+    }
+
+    return null;
+  }
+
+  async function getNextTableId(sb, tableName) {
+    try {
+      var { data: maxRows } = await sb.from(tableName).select('id').order('id', { ascending: false }).limit(1);
+      if (maxRows && maxRows[0] && maxRows[0].id != null && !isNaN(Number(maxRows[0].id))) {
+        return Number(maxRows[0].id) + 1;
+      }
+    } catch (e) {}
+    return 1;
+  }
+
+  async function insertRowWithAutoId(sb, tableName, payload, selectCols) {
+    var sel = selectCols || 'id';
+    var res1 = await sb.from(tableName).insert([payload]).select(sel).single();
+    if (!res1.error && res1.data) return res1;
+
+    // Nếu lỗi do thiếu id tự tăng hoặc lệch sequence PostgreSQL sau khi import SQLite/seed
+    var errMsg = (res1.error && res1.error.message) ? String(res1.error.message).toLowerCase() : '';
+    if (errMsg.indexOf('id') !== -1 || errMsg.indexOf('null') !== -1 || errMsg.indexOf('duplicate') !== -1 || errMsg.indexOf('unique') !== -1) {
+      var nextId = await getNextTableId(sb, tableName);
+      var payloadWithId = Object.assign({ id: nextId }, payload);
+      var res2 = await sb.from(tableName).insert([payloadWithId]).select(sel).single();
+      if (!res2.error && res2.data) return res2;
+      return res2;
+    }
+    return res1;
+  }
+
+  async function insertItemsWithAutoId(sb, tableName, itemsArray) {
+    if (!Array.isArray(itemsArray) || !itemsArray.length) return { error: null };
+    var res1 = await sb.from(tableName).insert(itemsArray);
+    if (!res1.error) return res1;
+
+    var errMsg = (res1.error && res1.error.message) ? String(res1.error.message).toLowerCase() : '';
+    if (errMsg.indexOf('id') !== -1 || errMsg.indexOf('null') !== -1 || errMsg.indexOf('duplicate') !== -1 || errMsg.indexOf('unique') !== -1) {
+      var nextId = await getNextTableId(sb, tableName);
+      var withIds = itemsArray.map(function (it, idx) {
+        return Object.assign({ id: nextId + idx }, it);
+      });
+      return await sb.from(tableName).insert(withIds);
+    }
+    return res1;
+  }
+
+  async function ensureCrmCustomerProfile(rec, customReceiver, customPhone, customAddress) {
+    var sb = window.supabaseClient;
+    if (!sb || !rec) return null;
+
+    var displayFullname = '[' + rec.code + '] ' + rec.company +
+      (customReceiver && customReceiver !== rec.company ? ' (' + customReceiver + ')' : '');
+    var b2bEmail = rec.code.toLowerCase() + '@b2b.vugiaphat.vn';
+    var phoneVal = customPhone || rec.phone || '';
+    var addrVal = customAddress || rec.address || '';
+
+    var fallbackUserId = (Admin.me && Admin.me.id) ? Admin.me.id : null;
+
+    try {
+      // 1. Kiểm tra nếu đã lưu supabaseUserId
+      if (rec.supabaseUserId) {
+        var { data: byId } = await sb.from('profiles').select('id, fullname, email').eq('id', rec.supabaseUserId).maybeSingle();
+        if (byId && byId.id) {
+          await sb.from('profiles').update({
+            fullname: displayFullname,
+            phone: phoneVal,
+            address: addrVal
+          }).eq('id', byId.id);
+          return byId.id;
+        }
+      }
+
+      // 2. Tìm theo email chuẩn B2B hoặc tên có chứa [Mã KH]
+      var { data: allProfs } = await sb.from('profiles').select('id, fullname, email, phone, address, is_admin').order('id');
+      if (Array.isArray(allProfs) && allProfs.length > 0) {
+        var nonAdmin = allProfs.find(function (p) { return Number(p.is_admin) === 0; });
+        fallbackUserId = (nonAdmin && nonAdmin.id) || allProfs[0].id || fallbackUserId;
+
+        var matched = allProfs.find(function (p) {
+          if (p.email && String(p.email).toLowerCase() === b2bEmail) return true;
+          if (p.fullname && String(p.fullname).indexOf('[' + rec.code + ']') !== -1) return true;
+          if (p.fullname && rec.company && String(p.fullname).toLowerCase() === String(rec.company).toLowerCase()) return true;
+          return false;
+        });
+        if (matched && matched.id) {
+          await sb.from('profiles').update({
+            fullname: displayFullname,
+            phone: phoneVal || matched.phone || '',
+            address: addrVal || matched.address || ''
+          }).eq('id', matched.id);
+          return matched.id;
+        }
+      }
+
+      // 3. Tạo mới hồ sơ khách hàng B2B trong bảng profiles (có hỗ trợ tự cấp ID nếu bảng thiếu sequence)
+      var baseProfilePayload = {
+        fullname: displayFullname,
+        email: b2bEmail,
+        phone: phoneVal,
+        address: addrVal,
+        is_admin: 0,
+        created_at: new Date().toISOString()
+      };
+
+      var insRes = await insertRowWithAutoId(sb, 'profiles', baseProfilePayload, 'id');
+      if (insRes && !insRes.error && insRes.data && insRes.data.id) {
+        return insRes.data.id;
+      }
+
+      // Thử lại không có cột created_at phòng trường hợp schema profiles tối giản
+      delete baseProfilePayload.created_at;
+      var insRes2 = await insertRowWithAutoId(sb, 'profiles', baseProfilePayload, 'id');
+      if (insRes2 && !insRes2.error && insRes2.data && insRes2.data.id) {
+        return insRes2.data.id;
+      }
+    } catch (e) {
+      console.warn('ensureCrmCustomerProfile warning:', e);
+    }
+    // Trả về fallbackUserId hợp lệ để bảng `order` không bao giờ bị lỗi khóa ngoại user_id = null
+    return fallbackUserId;
+  }
+
+  async function resolveB2BSkuMap() {
+    if (_cachedSkuMap && Object.keys(_cachedSkuMap.bySku).length >= 5) {
+      return _cachedSkuMap;
+    }
+    var sb = window.supabaseClient;
+    var out = { bySku: {}, byProductId: {}, fallbackProductId: null };
+    if (!sb) return out;
+
+    try {
+      var cfg = getPricingConfig();
+      var b2bProducts = (cfg && cfg.products) || [];
+      var { data: dbProds } = await sb.from('product').select('id, name, price, image').order('id');
+      if (!Array.isArray(dbProds)) dbProds = [];
+      if (dbProds.length > 0) out.fallbackProductId = dbProds[0].id;
+
+      var defaultCatId = 1;
+      try {
+        var { data: cats } = await sb.from('category').select('id').order('id').limit(1);
+        if (cats && cats[0] && cats[0].id) defaultCatId = cats[0].id;
+      } catch (ce) {}
+
+      for (var i = 0; i < b2bProducts.length; i++) {
+        var bp = b2bProducts[i];
+        var sku = bp.code;
+        var exact = dbProds.find(function (dp) {
+          return dp.name && (dp.name.indexOf('[' + sku + ']') !== -1 || dp.name.toLowerCase() === bp.name.toLowerCase());
+        });
+
+        if (exact) {
+          out.bySku[sku] = exact.id;
+          out.byProductId[exact.id] = sku;
+          continue;
+        }
+
+        // Thử thêm sản phẩm B2B chuẩn vào bảng product (in_stock: 1 theo chuẩn schema)
+        var defaultImg = sku.indexOf('PE') === 0 ? 'Mang_PE1_Active.webp' : 'opp_trong1.webp';
+        if (dbProds.length > 0) {
+          var sampleProd = dbProds.find(function (dp) {
+            var n = String(dp.name || '').toLowerCase();
+            return sku.indexOf('PE') === 0 ? (n.indexOf('pe') !== -1 || n.indexOf('màng') !== -1) : (n.indexOf('băng keo') !== -1 || n.indexOf('opp') !== -1);
+          });
+          if (sampleProd && sampleProd.image) defaultImg = sampleProd.image;
+        }
+
+        var prodRes = await insertRowWithAutoId(sb, 'product', {
+          name: '[' + sku + '] ' + bp.name,
+          price: Number(bp.tier1BasePrice) || 100000,
+          image: defaultImg,
+          in_stock: 1,
+          category_id: defaultCatId
+        }, 'id, name');
+
+        if (prodRes && !prodRes.error && prodRes.data && prodRes.data.id) {
+          out.bySku[sku] = prodRes.data.id;
+          out.byProductId[prodRes.data.id] = sku;
+          dbProds.push(prodRes.data);
+          if (!out.fallbackProductId) out.fallbackProductId = prodRes.data.id;
+        } else {
+          // Fallback khớp tương đối theo từ khóa nếu không insert được
+          var kwMatch = dbProds.find(function (dp) {
+            var n = String(dp.name || '').toLowerCase();
+            if (sku === 'PE-02') return n.indexOf('pe') !== -1 && (n.indexOf('khổ') !== -1 || n.indexOf('lớn') !== -1);
+            if (sku.indexOf('PE') === 0) return n.indexOf('pe') !== -1 || n.indexOf('màng') !== -1;
+            if (sku === 'OPP-02') return (n.indexOf('băng keo') !== -1 || n.indexOf('opp') !== -1) && n.indexOf('200') !== -1;
+            return n.indexOf('băng keo') !== -1 || n.indexOf('opp') !== -1;
+          }) || dbProds[0];
+
+          if (kwMatch) {
+            out.bySku[sku] = kwMatch.id;
+            if (!out.byProductId[kwMatch.id]) out.byProductId[kwMatch.id] = sku;
+          }
+        }
+      }
+
+      _cachedSkuMap = out;
+    } catch (e) {
+      console.warn('resolveB2BSkuMap warning:', e);
+    }
+    return out;
+  }
+
+  async function createLinkedB2BOrder(recCode, ordLines, orderMeta) {
+    var list = getRecords();
+    var target = list.find(function (r) { return r.code === recCode; });
+    if (!target) return { ok: false, error: 'Không tìm thấy khách hàng ' + recCode };
+
+    var meta = orderMeta || {};
+    var cleanLines = (Array.isArray(ordLines) ? ordLines : []).map(function (l) {
+      var q = Math.max(1, Number(l.qty) || 0);
+      var p = Math.max(0, Number(l.unitPrice) || 0);
+      return {
+        sku: l.sku || 'PE-01',
+        name: l.name || l.sku || 'Sản phẩm B2B',
+        qty: q,
+        unitPrice: p,
+        subtotal: q * p
+      };
+    });
+
+    if (!cleanLines.length) {
+      return { ok: false, error: 'Đơn hàng phải có ít nhất 1 mặt hàng.' };
+    }
+
+    var totalQty = cleanLines.reduce(function (s, l) { return s + l.qty; }, 0);
+    var totalAmount = cleanLines.reduce(function (s, l) { return s + l.subtotal; }, 0);
+    var avgPrice = totalQty > 0 ? Math.round(totalAmount / totalQty) : 0;
+    var creditDaysVal = Number(meta.creditDays) || 0;
+    var cycleDaysVal = Number(meta.reorderCycleDays) || 25;
+    var todayStr = addDaysIso(0);
+    var dueStr = creditDaysVal > 0 ? addDaysIso(creditDaysVal) : todayStr;
+    var nextReorderStr = addDaysIso(cycleDaysVal);
+    var sqlNow = (Admin.util && Admin.util.nowSQL)
+      ? Admin.util.nowSQL()
+      : new Date().toISOString().slice(0, 19).replace('T', ' ');
+    var initialStatus = meta.status || 'pending';
+
+    var createdOrderId = null;
+    var syncedSupabase = false;
+    var supabaseErrorMsg = null;
+    var sb = window.supabaseClient;
+
+    if (sb && typeof sb.from === 'function') {
+      try {
+        var userId = await ensureCrmCustomerProfile(
+          target,
+          meta.receiver || target.contactPerson || target.company,
+          meta.phone || target.phone,
+          meta.address || target.address
+        );
+        if (userId) target.supabaseUserId = userId;
+
+        var skuMap = await resolveB2BSkuMap();
+
+        var orderPayload = {
+          user_id: userId,
+          order_date: sqlNow,
+          status: initialStatus,
+          total_amount: totalAmount
+        };
+
+        var ordRes = await insertRowWithAutoId(sb, 'order', orderPayload, 'id, order_date, status');
+        if (ordRes.error && Admin.me && Admin.me.id && userId !== Admin.me.id) {
+          // Fallback sang user_id của Admin đang đăng nhập nếu user_id bị từ chối khóa ngoại
+          orderPayload.user_id = Admin.me.id;
+          ordRes = await insertRowWithAutoId(sb, 'order', orderPayload, 'id, order_date, status');
+        }
+
+        if (!ordRes.error && ordRes.data && ordRes.data.id) {
+          createdOrderId = ordRes.data.id;
+          syncedSupabase = true;
+
+          var orderItemsPayload = cleanLines.map(function (ln) {
+            return {
+              order_id: createdOrderId,
+              product_id: (skuMap.bySku && skuMap.bySku[ln.sku]) || skuMap.fallbackProductId || 1,
+              quantity: ln.qty,
+              unit_price: ln.unitPrice,
+              subtotal: ln.subtotal
+            };
+          });
+
+          var itemRes = await insertItemsWithAutoId(sb, 'order_item', orderItemsPayload);
+          if (itemRes && itemRes.error) {
+            console.warn('Lưu dòng hàng order_item warning:', itemRes.error);
+            supabaseErrorMsg = 'Lưu bảng order_item: ' + itemRes.error.message;
+          }
+        } else if (ordRes && ordRes.error) {
+          supabaseErrorMsg = ordRes.error.message || 'Lỗi ghi bảng order trên Supabase';
+          console.warn('createLinkedB2BOrder order insert error:', ordRes.error);
+        }
+      } catch (err) {
+        supabaseErrorMsg = err.message || String(err);
+        console.warn('createLinkedB2BOrder Supabase error:', err);
+      }
+    }
+
+    if (!createdOrderId) {
+      createdOrderId = 'B2B-' + Date.now().toString().slice(-5);
+    }
+
+    var paymentStatText = creditDaysVal > 0
+      ? ('Trong hạn công nợ (' + creditDaysVal + 'N)')
+      : (initialStatus === 'paid' ? 'Đã thu COD' : 'COD - Chờ giao & thu tiền');
+
+    var historyEntry = {
+      orderId: createdOrderId,
+      orderDate: todayStr,
+      orderDateTime: sqlNow,
+      status: initialStatus,
+      qty: totalQty,
+      unitPrice: avgPrice,
+      totalAmount: totalAmount,
+      items: cleanLines,
+      creditDays: creditDaysVal,
+      creditDueDate: dueStr,
+      paymentStatus: paymentStatText,
+      receiver: meta.receiver || target.contactPerson || target.company,
+      phone: meta.phone || target.phone,
+      address: meta.address || target.address,
+      note: meta.note || '',
+      _syncedToDb: syncedSupabase
+    };
+
+    target.status = 'Đã chốt đơn';
+    target.expectedVolume = totalQty;
+    target.orderItems = cleanLines.map(function (l) { return { sku: l.sku, qty: l.qty }; });
+    target.lastOrderDate = todayStr;
+    target.reorderCycleDays = cycleDaysVal;
+    target.nextFollowUp = nextReorderStr;
+    target.creditDueDate = dueStr;
+    target.paymentStatus = paymentStatText;
+
+    if (!Array.isArray(target.orderHistory)) target.orderHistory = [];
+    target.orderHistory.unshift(historyEntry);
+
+    // Liên kết trạng thái Báo giá nếu chốt đơn từ Báo giá
+    if (Array.isArray(target.quoteHistory) && target.quoteHistory.length > 0) {
+      var matchedQ = null;
+      if (meta.fromQuoteId) {
+        matchedQ = target.quoteHistory.find(function (q) { return q && q.quoteId === meta.fromQuoteId; });
+      }
+      if (!matchedQ) {
+        matchedQ = target.quoteHistory[0];
+      }
+      if (matchedQ) {
+        matchedQ.status = 'accepted';
+        matchedQ.convertedOrderId = createdOrderId;
+        historyEntry.fromQuoteId = matchedQ.quoteId;
+      }
+    }
+
+    saveRecords(list);
+
+    var prodSummary = cleanLines.map(function (l) {
+      return l.sku + ' (' + l.qty.toLocaleString('vi-VN') + 'c x ' + l.unitPrice.toLocaleString('vi-VN') + 'đ)';
+    }).join(' + ');
+
+    addActivity(
+      target.code,
+      'Tạo Đơn hàng B2B #' + createdOrderId,
+      'Đã lên đơn sỉ #' + createdOrderId + ' (' + cleanLines.length + ' mặt hàng): ' + prodSummary +
+      ' — Tổng: ' + totalAmount.toLocaleString('vi-VN') + ' VNĐ (' + paymentStatText +
+      ', Đáo hạn: ' + dueStr + '). Hẹn Re-order sau ' + cycleDaysVal + ' ngày (' + nextReorderStr + ').'
+    );
+
+    if (Admin.refreshBadges) Admin.refreshBadges();
+
+    return {
+      ok: true,
+      orderId: createdOrderId,
+      syncedSupabase: syncedSupabase,
+      supabaseError: supabaseErrorMsg,
+      record: target,
+      historyEntry: historyEntry
+    };
+  }
+
+  function syncOrderStatusToCrm(orderId, newStatus, updatedOrderData, isDeleted) {
+    if (orderId == null) return null;
+    var list = getRecords();
+    var ordIdStr = String(orderId);
+    var lookupObj = Object.assign({ id: orderId }, updatedOrderData || {});
+    var match = findRecordByOrder(lookupObj, list);
+    if (!match || !match.record) return null;
+
+    var rec = match.record;
+    if (!Array.isArray(rec.orderHistory)) rec.orderHistory = [];
+    var histIdx = rec.orderHistory.findIndex(function (h) { return h && String(h.orderId) === ordIdStr; });
+    var todayStr = addDaysIso(0);
+
+    if (isDeleted) {
+      if (histIdx !== -1) {
+        rec.orderHistory.splice(histIdx, 1);
+      }
+      if (rec.orderHistory.length > 0) {
+        var latest = rec.orderHistory[0];
+        rec.lastOrderDate = latest.orderDate || rec.lastOrderDate;
+        rec.paymentStatus = latest.paymentStatus || rec.paymentStatus;
+      }
+      saveRecords(list);
+      addActivity(rec.code, 'Xóa Đơn hàng #' + ordIdStr, 'Đơn hàng #' + ordIdStr + ' đã bị xóa khỏi Phân hệ Đơn hàng (#/orders).');
+      return rec;
+    }
+
+    var statusLabels = {
+      pending: 'Chờ xử lý',
+      paid: 'Đã thanh toán',
+      shipped: 'Đã giao hàng',
+      cancelled: 'Đã hủy'
+    };
+    var stLabel = statusLabels[newStatus] || newStatus || 'Cập nhật';
+
+    if (histIdx === -1 && updatedOrderData) {
+      // Đơn hàng mới được tạo trực tiếp từ #/orders cho khách hàng B2B này
+      var newEntry = {
+        orderId: orderId,
+        orderDate: (updatedOrderData.order_date || todayStr).slice(0, 10),
+        orderDateTime: updatedOrderData.order_date || todayStr,
+        status: newStatus || 'pending',
+        qty: Number(updatedOrderData.qty) || Number(rec.expectedVolume) || 0,
+        unitPrice: Number(updatedOrderData.unitPrice) || 0,
+        totalAmount: Number(updatedOrderData.total_amount) || 0,
+        items: Array.isArray(updatedOrderData.items) ? updatedOrderData.items : [],
+        creditDays: rec.policy && rec.policy.indexOf('30') !== -1 ? 30 : (rec.policy && rec.policy.indexOf('15') !== -1 ? 15 : 0),
+        creditDueDate: rec.creditDueDate || todayStr,
+        paymentStatus: newStatus === 'paid' ? ('Đã thu đủ (' + todayStr + ')') : 'Đồng bộ từ #/orders',
+        _syncedToDb: true
+      };
+      rec.orderHistory.unshift(newEntry);
+      histIdx = 0;
+      rec.status = 'Đã chốt đơn';
+      rec.lastOrderDate = newEntry.orderDate;
+    }
+
+    if (histIdx !== -1) {
+      var item = rec.orderHistory[histIdx];
+      if (newStatus) item.status = newStatus;
+      if (updatedOrderData) {
+        if (updatedOrderData.total_amount != null) item.totalAmount = Number(updatedOrderData.total_amount) || 0;
+        if (updatedOrderData.qty != null && updatedOrderData.qty > 0) {
+          item.qty = Number(updatedOrderData.qty);
+          item.unitPrice = Math.round(item.totalAmount / item.qty);
+        }
+        if (Array.isArray(updatedOrderData.items) && updatedOrderData.items.length > 0) {
+          item.items = updatedOrderData.items;
+        }
+        if (updatedOrderData.order_date) {
+          item.orderDateTime = updatedOrderData.order_date;
+          item.orderDate = String(updatedOrderData.order_date).slice(0, 10);
+        }
+      }
+
+      if (newStatus === 'paid') {
+        item.paymentStatus = 'Đã thu đủ (' + todayStr + ')';
+        if (histIdx === 0) {
+          rec.paymentStatus = 'Đã thu đủ công nợ (' + todayStr + ')';
+        }
+      } else if (newStatus === 'shipped') {
+        var cDays = Number(item.creditDays) || 0;
+        item.paymentStatus = cDays > 0
+          ? ('Đã giao kho · Chờ thu CN (' + cDays + 'N)')
+          : 'Đã giao kho · Chờ đối soát COD';
+        if (histIdx === 0 && (!rec.paymentStatus || rec.paymentStatus.indexOf('Đã thu đủ') === -1)) {
+          rec.paymentStatus = item.paymentStatus;
+        }
+      } else if (newStatus === 'cancelled') {
+        item.paymentStatus = 'Đơn đã hủy';
+        if (histIdx === 0) {
+          rec.paymentStatus = 'Đơn gần nhất đã hủy (#' + ordIdStr + ')';
+        }
+      } else if (newStatus === 'pending') {
+        var cd = Number(item.creditDays) || 0;
+        item.paymentStatus = cd > 0 ? ('Trong hạn công nợ (' + cd + 'N)') : 'Chờ giao & thu COD';
+        if (histIdx === 0) {
+          rec.paymentStatus = item.paymentStatus;
+        }
+      }
+    }
+
+    saveRecords(list);
+    addActivity(
+      rec.code,
+      'Đồng bộ Đơn hàng #' + ordIdStr,
+      'Đơn hàng #' + ordIdStr + ' cập nhật trạng thái: "' + stLabel + '"' +
+      (rec.orderHistory[histIdx] ? (' — Giá trị: ' + Number(rec.orderHistory[histIdx].totalAmount || 0).toLocaleString('vi-VN') + ' đ (' + (rec.orderHistory[histIdx].paymentStatus || '') + ').') : '.')
+    );
+    return rec;
+  }
+
+  async function syncOrdersFromSupabase() {
+    var sb = window.supabaseClient;
+    if (!sb || typeof sb.from !== 'function') return false;
+
+    try {
+      // 0. Đồng bộ cấu hình CRM B2B & Bảng giá từ bảng `settings` trên Supabase (nếu có)
+      try {
+        var { data: cloudSettings } = await sb
+          .from('settings')
+          .select('key, value')
+          .in('key', [STORAGE_KEY_CRM, STORAGE_KEY_PRICING]);
+
+        if (Array.isArray(cloudSettings) && cloudSettings.length > 0) {
+          cloudSettings.forEach(function (row) {
+            if (row.key === STORAGE_KEY_PRICING && row.value && !localStorage.getItem(STORAGE_KEY_PRICING)) {
+              localStorage.setItem(STORAGE_KEY_PRICING, row.value);
+            }
+            if (row.key === STORAGE_KEY_CRM && row.value && !localStorage.getItem(STORAGE_KEY_CRM)) {
+              localStorage.setItem(STORAGE_KEY_CRM, row.value);
+            }
+          });
+        } else {
+          // Nếu trên bảng settings chưa có bản ghi CRM B2B thì đẩy bản hiện tại lên
+          scheduleCloudSync();
+        }
+      } catch (eCloud) {}
+
+      var list = getRecords();
+      var changed = false;
+
+      // 1. Tự động đẩy các đơn B2B cục bộ (B2B-...) chưa có trên bảng `order` Supabase lên DB để cấp mã #orderId thật
+      for (var ri = 0; ri < list.length; ri++) {
+        var rItem = list[ri];
+        if (!Array.isArray(rItem.orderHistory) || !rItem.orderHistory.length) continue;
+        for (var hi = 0; hi < rItem.orderHistory.length; hi++) {
+          var hEntry = rItem.orderHistory[hi];
+          if (hEntry && String(hEntry.orderId || '').indexOf('B2B-') === 0 && !hEntry._syncedToDb) {
+            try {
+              var uId = await ensureCrmCustomerProfile(rItem);
+              if (uId) rItem.supabaseUserId = uId;
+              var skuMap = await resolveB2BSkuMap();
+              var ordDt = hEntry.orderDateTime || ((hEntry.orderDate || addDaysIso(0)) + ' 09:00:00');
+              var pushPayload = {
+                user_id: uId || (Admin.me && Admin.me.id) || 1,
+                order_date: ordDt,
+                status: hEntry.status || 'pending',
+                total_amount: Number(hEntry.totalAmount) || 0
+              };
+
+              var pushRes = await insertRowWithAutoId(sb, 'order', pushPayload, 'id');
+              if (pushRes.error && Admin.me && Admin.me.id) {
+                pushPayload.user_id = Admin.me.id;
+                pushRes = await insertRowWithAutoId(sb, 'order', pushPayload, 'id');
+              }
+
+              if (!pushRes.error && pushRes.data && pushRes.data.id) {
+                var pushedOrdId = pushRes.data.id;
+                var pLines = Array.isArray(hEntry.items) && hEntry.items.length
+                  ? hEntry.items
+                  : [{ sku: 'PE-01', qty: Number(hEntry.qty) || 500, unitPrice: Number(hEntry.unitPrice) || 0 }];
+                var dbItems = [];
+                pLines.forEach(function (pl) {
+                  var pid = (skuMap.bySku && skuMap.bySku[pl.sku]) || skuMap.fallbackProductId || 1;
+                  var q = Number(pl.qty) || 0;
+                  var up = Number(pl.unitPrice) || 0;
+                  if (pid && q > 0) {
+                    dbItems.push({
+                      order_id: pushedOrdId,
+                      product_id: pid,
+                      quantity: q,
+                      unit_price: up,
+                      subtotal: q * up
+                    });
+                  }
+                });
+                if (dbItems.length > 0) {
+                  await insertItemsWithAutoId(sb, 'order_item', dbItems);
+                }
+                hEntry.orderId = pushedOrdId;
+                hEntry._syncedToDb = true;
+                changed = true;
+              }
+            } catch (errPush) {
+              console.warn('Auto-push local B2B order warning:', errPush);
+            }
+          }
+        }
+      }
+
+      // 2. Kéo toàn bộ đơn hàng từ bảng `order` trên Supabase về đồng bộ với CRM B2B
+      var { data: orders, error } = await sb
+        .from('order')
+        .select('id, user_id, order_date, status, total_amount, profiles(id, fullname, email, phone, address), order_item(quantity, unit_price, subtotal, product_id, product(name))')
+        .order('id', { ascending: false });
+
+      if (!error && Array.isArray(orders)) {
+        orders.forEach(function (o) {
+          var lookup = {
+            id: o.id,
+            user_id: o.user_id,
+            fullname: o.profiles ? o.profiles.fullname : '',
+            email: o.profiles ? o.profiles.email : ''
+          };
+          var match = findRecordByOrder(lookup, list);
+          if (!match || !match.record) return;
+
+          var rec = match.record;
+          if (o.user_id && !rec.supabaseUserId) {
+            rec.supabaseUserId = o.user_id;
+            changed = true;
+          }
+          if (!Array.isArray(rec.orderHistory)) rec.orderHistory = [];
+
+          var rawItems = Array.isArray(o.order_item) ? o.order_item : [];
+          var totalUnits = rawItems.reduce(function (s, it) { return s + (Number(it.quantity) || 0); }, 0);
+          var mappedItems = rawItems.map(function (it) {
+            var pName = (it.product && it.product.name) ? it.product.name : ('Sản phẩm #' + it.product_id);
+            var skuMatch = pName.match(/\[([A-Z]+-\d+)\]/);
+            var skuCode = skuMatch ? skuMatch[1] : (pName.toLowerCase().indexOf('pe') !== -1 ? 'PE-01' : 'OPP-01');
+            return {
+              sku: skuCode,
+              name: pName.replace(/^\[[A-Z]+-\d+\]\s*/, ''),
+              qty: Number(it.quantity) || 0,
+              unitPrice: Number(it.unit_price) || 0,
+              subtotal: Number(it.subtotal) || 0
+            };
+          });
+
+          var existing = rec.orderHistory.find(function (h) { return h && String(h.orderId) === String(o.id); });
+          var ordDateIso = o.order_date ? String(o.order_date).slice(0, 10) : addDaysIso(0);
+
+          if (existing) {
+            existing._syncedToDb = true;
+            if (existing.status !== o.status || Number(existing.totalAmount) !== Number(o.total_amount) || (totalUnits > 0 && Number(existing.qty) !== totalUnits)) {
+              existing.status = o.status;
+              existing.totalAmount = Number(o.total_amount) || 0;
+              if (totalUnits > 0) {
+                existing.qty = totalUnits;
+                existing.unitPrice = Math.round(existing.totalAmount / totalUnits);
+              }
+              if (mappedItems.length > 0) existing.items = mappedItems;
+              if (o.status === 'paid') {
+                existing.paymentStatus = 'Đã thu đủ (' + ordDateIso + ')';
+                if (rec.orderHistory[0] === existing) rec.paymentStatus = 'Đã thu đủ công nợ (' + ordDateIso + ')';
+              } else if (o.status === 'cancelled') {
+                existing.paymentStatus = 'Đơn đã hủy';
+              } else if (o.status === 'shipped') {
+                var cd = Number(existing.creditDays) || 0;
+                existing.paymentStatus = cd > 0 ? ('Đã giao kho · Chờ thu CN (' + cd + 'N)') : 'Đã giao kho · Chờ thu COD';
+              }
+              changed = true;
+            }
+          } else {
+            var cDays = rec.policy && rec.policy.indexOf('30') !== -1 ? 30 : (rec.policy && rec.policy.indexOf('15') !== -1 ? 15 : 0);
+            var payStat = o.status === 'paid'
+              ? ('Đã thu đủ (' + ordDateIso + ')')
+              : (o.status === 'cancelled' ? 'Đơn đã hủy' : (cDays > 0 ? ('Trong hạn công nợ (' + cDays + 'N)') : 'COD - Chờ thu'));
+            rec.orderHistory.push({
+              orderId: o.id,
+              orderDate: ordDateIso,
+              orderDateTime: o.order_date || ordDateIso,
+              status: o.status || 'pending',
+              qty: totalUnits || Number(rec.expectedVolume) || 0,
+              unitPrice: totalUnits > 0 ? Math.round((Number(o.total_amount) || 0) / totalUnits) : 0,
+              totalAmount: Number(o.total_amount) || 0,
+              items: mappedItems,
+              creditDays: cDays,
+              creditDueDate: ordDateIso,
+              paymentStatus: payStat,
+              _syncedToDb: true
+            });
+            rec.orderHistory.sort(function (a, b) {
+              return String(b.orderDateTime || b.orderDate || '').localeCompare(String(a.orderDateTime || a.orderDate || ''));
+            });
+            if (rec.status !== 'Đã chốt đơn' && o.status !== 'cancelled') {
+              rec.status = 'Đã chốt đơn';
+            }
+            if (rec.orderHistory[0] && rec.orderHistory[0].orderDate) {
+              rec.lastOrderDate = rec.orderHistory[0].orderDate;
+            }
+            changed = true;
+          }
+        });
+      }
+
+      if (changed) {
+        saveRecords(list);
+      }
+      return changed;
+    } catch (e) {
+      console.warn('syncOrdersFromSupabase warning:', e);
+      return false;
+    }
+  }
+
+  function saveCustomerQuote(recCode, quoteOpts) {
+    var list = getRecords();
+    var target = list.find(function (r) { return r && r.code === recCode; });
+    if (!target) return null;
+
+    var opts = quoteOpts || {};
+    var rawItems = Array.isArray(opts.items) && opts.items.length
+      ? opts.items
+      : getDefaultOrderItemsForRecord(target);
+
+    var multiCalc = calculateMultiProductOrder(rawItems, { policy: target.policy });
+    var vatPct = opts.vatPct !== undefined ? Number(opts.vatPct) : 8;
+    var validDays = Number(opts.validDays) || 15;
+    var validText = opts.validText || (validDays + ' ngày');
+    var todayStr = addDaysIso(0);
+    var nowIso = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    var subTotal = multiCalc.totalRevenue || 0;
+    var vatAmount = Math.round(subTotal * (vatPct / 100));
+    var grandTotal = subTotal + vatAmount;
+    var salesRepObj = getSalesRepInfo(target.salesRep);
+
+    if (!Array.isArray(target.quoteHistory)) target.quoteHistory = [];
+
+    var mappedItems = multiCalc.lines.map(function (ln) {
+      return {
+        sku: ln.sku,
+        name: ln.name,
+        qty: ln.qty,
+        listPrice: ln.listPrice,
+        unitPrice: ln.unitPrice,
+        subtotal: ln.lineRevenue,
+        netProfit: ln.lineNetProfit
+      };
+    });
+
+    // Tránh lưu trùng lặp nếu cùng ngày, cùng giỏ hàng & VAT (trừ khi forceNew = true)
+    var latestQ = target.quoteHistory[0];
+    if (!opts.forceNew && latestQ && latestQ.quoteDate === todayStr && Number(latestQ.subTotal) === subTotal && Number(latestQ.vatPct) === vatPct && Number(latestQ.totalVolume) === multiCalc.totalVolume) {
+      latestQ.quoteDateTime = nowIso;
+      latestQ.validDays = validDays;
+      latestQ.validUntil = addDaysIso(validDays);
+      latestQ.validText = validText;
+      latestQ.items = mappedItems;
+      if (opts.channel && latestQ.channel && latestQ.channel.indexOf(opts.channel) === -1) {
+        latestQ.channel = latestQ.channel + ' + ' + opts.channel;
+      } else if (opts.channel) {
+        latestQ.channel = opts.channel;
+      }
+      if (opts.note) latestQ.note = opts.note;
+      if (opts.status) latestQ.status = opts.status;
+      saveRecords(list);
+      return latestQ;
+    }
+
+    var verNum = target.quoteHistory.length + 1;
+    var quoteId = opts.quoteId || ('BG-' + target.code + '-' + todayStr.replace(/-/g, '') + '-' + String(verNum).padStart(2, '0'));
+
+    var newQuote = {
+      quoteId: quoteId,
+      version: verNum,
+      quoteDate: todayStr,
+      quoteDateTime: nowIso,
+      validDays: validDays,
+      validUntil: addDaysIso(validDays),
+      validText: validText,
+      vatPct: vatPct,
+      tierCode: multiCalc.tierCode,
+      tierLabel: multiCalc.tierLabel,
+      discountPct: multiCalc.discountPct,
+      creditDays: multiCalc.creditDays,
+      policy: target.policy || 'Chính sách sỉ chuẩn',
+      totalVolume: multiCalc.totalVolume,
+      subTotal: subTotal,
+      vatAmount: vatAmount,
+      grandTotal: grandTotal,
+      totalSavings: multiCalc.totalSavings || 0,
+      netProfit: multiCalc.totalNetProfit || 0,
+      netMarginPct: multiCalc.blendedMarginPct || 0,
+      items: mappedItems,
+      status: opts.status || 'sent', // sent | negotiating | accepted | expired
+      channel: opts.channel || 'Phiếu Báo Giá B2B',
+      salesRep: salesRepObj ? salesRepObj.name : (target.salesRep || 'B2B Team'),
+      note: opts.note || ('Báo giá sỉ ' + multiCalc.tierLabel + ' (' + multiCalc.lines.length + ' mặt hàng, ' + multiCalc.totalVolume.toLocaleString('vi-VN') + ' cuộn)')
+    };
+
+    target.quoteHistory.unshift(newQuote);
+
+    // Đồng bộ giỏ hàng hiện tại của khách hàng theo bản báo giá mới nhất
+    target.orderItems = mappedItems.map(function (it) { return { sku: it.sku, qty: it.qty }; });
+    target.expectedVolume = multiCalc.totalVolume;
+
+    saveRecords(list);
+
+    var itemBrief = mappedItems.map(function (it) {
+      return it.sku + ' (' + it.qty.toLocaleString('vi-VN') + 'c x ' + it.unitPrice.toLocaleString('vi-VN') + 'đ)';
+    }).join(' + ');
+
+    addActivity(
+      target.code,
+      'Lưu Báo giá #' + quoteId,
+      'Đã lưu lịch sử Báo giá ' + quoteId + ' [' + newQuote.channel + ']: ' + itemBrief +
+      ' — Tổng sau VAT (' + vatPct + '%): ' + grandTotal.toLocaleString('vi-VN') + ' đ (Biên LN ròng: ' + newQuote.netMarginPct + '%).'
+    );
+
+    return newQuote;
+  }
+
+  function updateCustomerQuoteStatus(recCode, quoteId, newStatus, extraData) {
+    var list = getRecords();
+    var target = list.find(function (r) { return r && r.code === recCode; });
+    if (!target || !Array.isArray(target.quoteHistory)) return null;
+
+    var q = target.quoteHistory.find(function (item) { return item && item.quoteId === quoteId; });
+    if (!q) return null;
+
+    if (newStatus) q.status = newStatus;
+    if (extraData && typeof extraData === 'object') {
+      Object.keys(extraData).forEach(function (k) {
+        q[k] = extraData[k];
+      });
+    }
+
+    var statusMap = {
+      sent: 'Đã gửi báo giá',
+      negotiating: 'Đang thương lượng giá',
+      accepted: 'Khách đồng ý / Đã chốt',
+      expired: 'Hết hiệu lực / Từ chối'
+    };
+
+    saveRecords(list);
+    addActivity(
+      target.code,
+      'Cập nhật Báo giá #' + quoteId,
+      'Báo giá ' + quoteId + ' chuyển trạng thái: "' + (statusMap[newStatus] || newStatus) + '"' + (q.note ? (' — Ghi chú: ' + q.note) : '')
+    );
+    return q;
+  }
+
+  function deleteCustomerQuote(recCode, quoteId) {
+    var list = getRecords();
+    var target = list.find(function (r) { return r && r.code === recCode; });
+    if (!target || !Array.isArray(target.quoteHistory)) return false;
+
+    var idx = target.quoteHistory.findIndex(function (item) { return item && item.quoteId === quoteId; });
+    if (idx === -1) return false;
+
+    target.quoteHistory.splice(idx, 1);
+    saveRecords(list);
+    addActivity(target.code, 'Xóa Báo giá #' + quoteId, 'Đã xóa bản lưu báo giá ' + quoteId + ' khỏi lịch sử báo giá.');
+    return true;
+  }
+
   Admin.b2b = {
     PIPELINE_STAGES: PIPELINE_STAGES,
     STAGE_META: STAGE_META,
@@ -1266,6 +2584,8 @@
     getRecommendedTruckSchedule: getRecommendedTruckSchedule,
     auditRecord: auditRecord,
     addDaysIso: addDaysIso,
+    getDefaultOrderItemsForRecord: getDefaultOrderItemsForRecord,
+    calculateMultiProductOrder: calculateMultiProductOrder,
     estimateDealFinancials: estimateDealFinancials,
     evaluateSlaStatus: evaluateSlaStatus,
     computeRegionalStats: computeRegionalStats,
@@ -1275,7 +2595,16 @@
     computeSalesRepStats: computeSalesRepStats,
     computeQuantitativeMetrics: computeQuantitativeMetrics,
     computeTierDistribution: computeTierDistribution,
-    getKeyAccounts: getKeyAccounts
+    getKeyAccounts: getKeyAccounts,
+    findRecordByOrder: findRecordByOrder,
+    ensureCrmCustomerProfile: ensureCrmCustomerProfile,
+    resolveB2BSkuMap: resolveB2BSkuMap,
+    createLinkedB2BOrder: createLinkedB2BOrder,
+    syncOrderStatusToCrm: syncOrderStatusToCrm,
+    syncOrdersFromSupabase: syncOrdersFromSupabase,
+    saveCustomerQuote: saveCustomerQuote,
+    updateCustomerQuoteStatus: updateCustomerQuoteStatus,
+    deleteCustomerQuote: deleteCustomerQuote
   };
 
 })(window.Admin);
